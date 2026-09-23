@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -9,6 +9,9 @@ const BISHKEK = {
   lat: 42.8746,
   lon: 74.5698,
 };
+
+const REQUEST_TIMEOUT_MS = 15000;
+const RETRY_DELAYS_MS = [0, 3000, 6000, 10000];
 
 type Source = {
   id: number;
@@ -77,8 +80,10 @@ type ForecastResponse = {
   predictions: ForecastPoint[];
 };
 
-function pm25ToAQI(pm25: number | null) {
-  if (pm25 === null) return null;
+function pm25ToAQI(pm25: number | null): number | null {
+  if (pm25 === null) {
+    return null;
+  }
 
   const breakpoints = [
     [0.0, 9.0, 0, 50],
@@ -143,7 +148,7 @@ function getAQIState(aqi: number | null) {
 function formatValue(
   value: number | null | undefined,
   digits = 1
-) {
+): string {
   if (value === null || value === undefined) {
     return "—";
   }
@@ -151,8 +156,12 @@ function formatValue(
   return value.toFixed(digits);
 }
 
-function formatUpdatedAt(value: string | null | undefined) {
-  if (!value) return "Not available";
+function formatUpdatedAt(
+  value: string | null | undefined
+): string {
+  if (!value) {
+    return "Not available";
+  }
 
   try {
     return new Intl.DateTimeFormat("en", {
@@ -166,93 +175,273 @@ function formatUpdatedAt(value: string | null | undefined) {
   }
 }
 
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+
+  const timeoutId = window.setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+function getForecastStatus(
+  forecastCount: number,
+  loading: boolean,
+  error: string | null
+): string {
+  if (forecastCount > 0) {
+    return "Ready";
+  }
+
+  if (loading) {
+    return "Loading";
+  }
+
+  if (error) {
+    return "Unavailable";
+  }
+
+  return "Pending";
+}
+
 export default function Home() {
-  const [nearby, setNearby] = useState<NearbyResponse | null>(null);
-  const [forecast, setForecast] = useState<ForecastResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [locationLabel, setLocationLabel] = useState("Locating you...");
-  const [usingDemo, setUsingDemo] = useState(false);
+  const [nearby, setNearby] =
+    useState<NearbyResponse | null>(null);
+
+  const [forecast, setForecast] =
+    useState<ForecastResponse | null>(null);
+
+  const [loading, setLoading] =
+    useState(true);
+
+  const [error, setError] =
+    useState<string | null>(null);
+
+  const [locationLabel, setLocationLabel] =
+    useState("Locating you...");
+
+  const [usingDemo, setUsingDemo] =
+    useState(false);
+
+  const [attemptText, setAttemptText] =
+    useState("Connecting to environmental data...");
+
+  const startupLoadedRef =
+    useRef(false);
+
+  const requestIdRef =
+    useRef(0);
 
   async function loadData(
     latitude: number,
     longitude: number,
     demo = false
   ) {
+    const requestId = ++requestIdRef.current;
+
     setLoading(true);
     setError(null);
     setUsingDemo(demo);
+    setAttemptText(
+      "Connecting to environmental data..."
+    );
 
-    try {
-      const nearbyResponse = await fetch(
-        `${API_URL}/api/v1/gis/nearby?lat=${latitude}&lon=${longitude}`,
-        {
-          cache: "no-store",
-        }
-      );
+    for (
+      let attempt = 0;
+      attempt < RETRY_DELAYS_MS.length;
+      attempt++
+    ) {
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
 
-      if (!nearbyResponse.ok) {
-        throw new Error(
-          `Nearby API failed with ${nearbyResponse.status}`
+      const delay =
+        RETRY_DELAYS_MS[attempt];
+
+      if (delay > 0) {
+        setAttemptText(
+          `Waking up environmental services... Retry ${attempt} of ${RETRY_DELAYS_MS.length - 1}`
+        );
+
+        await wait(delay);
+      } else {
+        setAttemptText(
+          "Connecting to environmental data..."
         );
       }
 
-      const nearbyData: NearbyResponse = await nearbyResponse.json();
-      setNearby(nearbyData);
-
-      const stationId = nearbyData.source.id;
-
-      const forecastResponse = await fetch(
-        `${API_URL}/api/v1/analytics/forecast/${stationId}`,
-        {
-          cache: "no-store",
-        }
-      );
-
-      if (forecastResponse.ok) {
-        const forecastData: ForecastResponse =
-          await forecastResponse.json();
-        setForecast(forecastData);
+      if (requestId !== requestIdRef.current) {
+        return;
       }
 
-      const city = nearbyData.source.city || "Detected location";
-      const country = nearbyData.source.country
-        ? `, ${nearbyData.source.country}`
-        : "";
+      try {
+        const nearbyResponse =
+          await fetchWithTimeout(
+            `${API_URL}/api/v1/gis/nearby?lat=${latitude}&lon=${longitude}`,
+            {
+              cache: "no-store",
+            }
+          );
 
-      setLocationLabel(`${city}${country}`);
-    } catch (err) {
-      console.error(err);
-      setError(
-        "AIRPredict could not reach the environmental data service."
-      );
-    } finally {
-      setLoading(false);
+        if (
+          !nearbyResponse.ok
+        ) {
+          throw new Error(
+            `Nearby API failed with status ${nearbyResponse.status}`
+          );
+        }
+
+        const nearbyData: NearbyResponse =
+          await nearbyResponse.json();
+
+        if (requestId !== requestIdRef.current) {
+          return;
+        }
+
+        setNearby(nearbyData);
+
+        const stationId =
+          nearbyData.source.id;
+
+        try {
+          const forecastResponse =
+            await fetchWithTimeout(
+              `${API_URL}/api/v1/analytics/forecast/${stationId}`,
+              {
+                cache: "no-store",
+              }
+            );
+
+          if (
+            forecastResponse.ok
+          ) {
+            const forecastData: ForecastResponse =
+              await forecastResponse.json();
+
+            if (
+              requestId === requestIdRef.current
+            ) {
+              setForecast(
+                forecastData
+              );
+            }
+          } else {
+            setForecast(null);
+          }
+        } catch (forecastError) {
+          console.error(
+            "AIRPredict forecast request failed:",
+            forecastError
+          );
+
+          setForecast(null);
+        }
+
+        const city =
+          nearbyData.source.city ||
+          "Detected location";
+
+        const country =
+          nearbyData.source.country
+            ? `, ${nearbyData.source.country}`
+            : "";
+
+        setLocationLabel(
+          `${city}${country}`
+        );
+
+        setError(null);
+        setLoading(false);
+        setAttemptText("Connected");
+
+        return;
+      } catch (err) {
+        console.error(
+          `AIRPredict request attempt ${
+            attempt + 1
+          } failed:`,
+          err
+        );
+
+        if (
+          attempt ===
+          RETRY_DELAYS_MS.length - 1
+        ) {
+          setError(
+            "Environmental data is temporarily unavailable. The service may be waking up. Please try again shortly."
+          );
+
+          setLoading(false);
+          setAttemptText(
+            "Connection temporarily unavailable"
+          );
+        }
+      }
     }
   }
 
   function useMyLocation() {
     setLoading(true);
     setError(null);
-    setLocationLabel("Locating you...");
+    setLocationLabel(
+      "Locating you..."
+    );
+    setAttemptText(
+      "Detecting your location..."
+    );
 
-    if (!navigator.geolocation) {
-      setError("Geolocation is not supported.");
-      setLoading(false);
+    if (
+      !navigator.geolocation
+    ) {
+      setLocationLabel(
+        "Bishkek demo"
+      );
+
+      void loadData(
+        BISHKEK.lat,
+        BISHKEK.lon,
+        true
+      );
+
       return;
     }
 
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        loadData(
+        void loadData(
           position.coords.latitude,
           position.coords.longitude,
           false
         );
       },
       () => {
-        setLocationLabel("Bishkek demo");
-        loadData(BISHKEK.lat, BISHKEK.lon, true);
+        setLocationLabel(
+          "Bishkek demo"
+        );
+
+        void loadData(
+          BISHKEK.lat,
+          BISHKEK.lon,
+          true
+        );
       },
       {
         enableHighAccuracy: true,
@@ -263,59 +452,138 @@ export default function Home() {
   }
 
   function loadBishkek() {
-    setLocationLabel("Bishkek demo");
-    loadData(BISHKEK.lat, BISHKEK.lon, true);
+    setLocationLabel(
+      "Bishkek demo"
+    );
+
+    void loadData(
+      BISHKEK.lat,
+      BISHKEK.lon,
+      true
+    );
   }
 
   useEffect(() => {
+    if (startupLoadedRef.current) {
+      return;
+    }
+
+    startupLoadedRef.current = true;
+
     useMyLocation();
   }, []);
 
-  const measurement = nearby?.latest_measurement || null;
-  const currentAQI = pm25ToAQI(measurement?.pm25 ?? null);
-  const aqiState = getAQIState(currentAQI);
-  const forecastPoints = forecast?.predictions || [];
+  const measurement =
+    nearby?.latest_measurement ||
+    null;
+
+  const currentAQI =
+    pm25ToAQI(
+      measurement?.pm25 ?? null
+    );
+
+  const aqiState =
+    getAQIState(currentAQI);
+
+  const forecastPoints =
+    forecast?.predictions || [];
 
   const chartPoints = useMemo(() => {
-    if (!forecastPoints.length) return "";
+    if (
+      !forecastPoints.length
+    ) {
+      return "";
+    }
 
-    const values = forecastPoints
-      .map((item) => item.predicted_aqi)
-      .filter((value): value is number => value !== null);
+    const values =
+      forecastPoints
+        .map(
+          (item) =>
+            item.predicted_aqi
+        )
+        .filter(
+          (
+            value
+          ): value is number =>
+            value !== null
+        );
 
-    if (!values.length) return "";
+    if (!values.length) {
+      return "";
+    }
 
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    const min =
+      Math.min(...values);
+
+    const max =
+      Math.max(...values);
 
     const width = 600;
     const height = 180;
 
     return forecastPoints
-      .map((item, index) => {
-        const value = item.predicted_aqi ?? min;
-        const x =
-          (index / Math.max(forecastPoints.length - 1, 1)) * width;
-        const normalized =
-          max === min ? 0.5 : (value - min) / (max - min);
-        const y = height - normalized * (height - 40) - 20;
+      .map(
+        (item, index) => {
+          const value =
+            item.predicted_aqi ??
+            min;
 
-        return `${x},${y}`;
-      })
+          const x =
+            (index /
+              Math.max(
+                forecastPoints.length -
+                  1,
+                1
+              )) *
+            width;
+
+          const normalized =
+            max === min
+              ? 0.5
+              : (value - min) /
+                (max - min);
+
+          const y =
+            height -
+            normalized *
+              (height - 40) -
+            20;
+
+          return `${x},${y}`;
+        }
+      )
       .join(" ");
   }, [forecastPoints]);
 
-  const mapEmbedUrl = useMemo(() => {
-    const lat = nearby?.source.latitude ?? BISHKEK.lat;
-    const lon = nearby?.source.longitude ?? BISHKEK.lon;
+  const mapEmbedUrl =
+    useMemo(() => {
+      const lat =
+        nearby?.source.latitude ??
+        BISHKEK.lat;
 
-    const left = lon - 0.06;
-    const right = lon + 0.06;
-    const top = lat + 0.03;
-    const bottom = lat - 0.03;
+      const lon =
+        nearby?.source.longitude ??
+        BISHKEK.lon;
 
-    return `https://www.openstreetmap.org/export/embed.html?bbox=${left}%2C${bottom}%2C${right}%2C${top}&layer=mapnik&marker=${lat}%2C${lon}`;
-  }, [nearby]);
+      const left =
+        lon - 0.06;
+
+      const right =
+        lon + 0.06;
+
+      const top =
+        lat + 0.03;
+
+      const bottom =
+        lat - 0.03;
+
+      return (
+        "https://www.openstreetmap.org/export/embed.html" +
+        `?bbox=${left}%2C${bottom}%2C${right}%2C${top}` +
+        `&layer=mapnik` +
+        `&marker=${lat}%2C${lon}`
+      );
+    }, [nearby]);
 
   return (
     <main className="site-shell">
@@ -331,8 +599,13 @@ export default function Home() {
           </div>
 
           <div>
-            <strong>AIRPredict</strong>
-            <small>Air quality intelligence</small>
+            <strong>
+              AIRPredict
+            </strong>
+
+            <small>
+              Air quality intelligence
+            </small>
           </div>
         </div>
 
@@ -353,28 +626,38 @@ export default function Home() {
         <div className="hero-copy">
           <div className="hero-tag">
             <span />
-            LOCATION-AWARE ATMOSPHERIC INSIGHT
+            LOCATION-AWARE
+            ATMOSPHERIC INSIGHT
           </div>
 
           <h1>
             Clean data for
             <br />
-            <span>the air around you.</span>
+            <span>
+              the air around you.
+            </span>
           </h1>
 
           <p className="hero-lead">
-            AIRPredict translates local environmental signals
-            into simple, understandable air-quality insights and
-            short-term forecasts.
+            AIRPredict translates local
+            environmental signals into simple,
+            understandable air-quality insights
+            and short-term forecasts.
           </p>
 
           <div className="hero-actions">
-            <button className="button-primary" onClick={useMyLocation}>
+            <button
+              className="button-primary"
+              onClick={useMyLocation}
+            >
               <LocationIcon />
               Use my location
             </button>
 
-            <button className="button-secondary" onClick={loadBishkek}>
+            <button
+              className="button-secondary"
+              onClick={loadBishkek}
+            >
               Explore live demo
               <ArrowIcon />
             </button>
@@ -382,30 +665,52 @@ export default function Home() {
 
           <div className="hero-proof">
             <div>
-              <strong>72h</strong>
-              <span>forecast horizon</span>
+              <strong>
+                72h
+              </strong>
+
+              <span>
+                forecast horizon
+              </span>
             </div>
 
             <div>
-              <strong>10 min</strong>
-              <span>backend refresh loop</span>
+              <strong>
+                10 min
+              </strong>
+
+              <span>
+                backend refresh loop
+              </span>
             </div>
 
             <div>
-              <strong>Dynamic</strong>
-              <span>source selection</span>
+              <strong>
+                Dynamic
+              </strong>
+
+              <span>
+                source selection
+              </span>
             </div>
           </div>
         </div>
 
         <div className="hero-visual">
-          <div className={`air-card ${aqiState.className}`}>
+          <div
+            className={`air-card ${aqiState.className}`}
+          >
             <div className="air-card-top">
               <div>
-                <span className="micro-label">CURRENT AIR QUALITY</span>
+                <span className="micro-label">
+                  CURRENT AIR QUALITY
+                </span>
+
                 <p>
                   {nearby?.source.city ||
-                    (usingDemo ? "Bishkek" : "Your location")}
+                    (usingDemo
+                      ? "Bishkek"
+                      : "Your location")}
                 </p>
               </div>
 
@@ -417,45 +722,97 @@ export default function Home() {
 
             <div className="aqi-main">
               <div className="aqi-value">
-                {loading ? <div className="skeleton-value" /> : currentAQI ?? "—"}
+                {loading ? (
+                  <div className="skeleton-value" />
+                ) : (
+                  currentAQI ?? "—"
+                )}
               </div>
 
               <div className="aqi-info">
-                <strong>{aqiState.label}</strong>
-                <span>US AQI</span>
+                <strong>
+                  {loading
+                    ? "Connecting"
+                    : aqiState.label}
+                </strong>
+
+                <span>
+                  US AQI
+                </span>
               </div>
             </div>
 
             <p className="aqi-message">
               {loading
-                ? "Connecting to environmental sources..."
-                : aqiState.message}
+                ? attemptText
+                : error
+                  ? error
+                  : aqiState.message}
             </p>
 
             <div className="mini-metrics">
               <div>
-                <span>PM2.5</span>
-                <strong>{formatValue(measurement?.pm25)}</strong>
-                <small>µg/m³</small>
+                <span>
+                  PM2.5
+                </span>
+
+                <strong>
+                  {formatValue(
+                    measurement?.pm25
+                  )}
+                </strong>
+
+                <small>
+                  µg/m³
+                </small>
               </div>
 
               <div>
-                <span>Temperature</span>
-                <strong>{formatValue(measurement?.temperature)}</strong>
-                <small>°C</small>
+                <span>
+                  Temperature
+                </span>
+
+                <strong>
+                  {formatValue(
+                    measurement?.temperature
+                  )}
+                </strong>
+
+                <small>
+                  °C
+                </small>
               </div>
 
               <div>
-                <span>Wind</span>
-                <strong>{formatValue(measurement?.wind_speed)}</strong>
-                <small>m/s</small>
+                <span>
+                  Wind
+                </span>
+
+                <strong>
+                  {formatValue(
+                    measurement?.wind_speed
+                  )}
+                </strong>
+
+                <small>
+                  m/s
+                </small>
               </div>
             </div>
 
             <div className="air-card-footer">
-              <span>Source: {nearby?.source.provider || "Connecting"}</span>
               <span>
-                Updated {formatUpdatedAt(nearby?.source.last_successful_update)}
+                Source:{" "}
+                {nearby?.source.provider ||
+                  "Connecting"}
+              </span>
+
+              <span>
+                Updated{" "}
+                {formatUpdatedAt(
+                  nearby?.source
+                    .last_successful_update
+                )}
               </span>
             </div>
           </div>
@@ -466,8 +823,14 @@ export default function Home() {
             </div>
 
             <div>
-              <span>Forecast engine</span>
-              <strong>{forecastPoints.length || 0} points ready</strong>
+              <span>
+                Forecast engine
+              </span>
+
+              <strong>
+                {forecastPoints.length}{" "}
+                points ready
+              </strong>
             </div>
           </div>
 
@@ -475,90 +838,144 @@ export default function Home() {
             <div className="floating-dot" />
 
             <div>
-              <span>Source provider</span>
-              <strong>{nearby?.source.provider || "Connecting"}</strong>
+              <span>
+                Source provider
+              </span>
+
+              <strong>
+                {nearby?.source.provider ||
+                  "Connecting"}
+              </strong>
             </div>
           </div>
         </div>
       </section>
 
-      {error && (
+      {error && !loading && (
         <div className="notice-bar">
           <div>
-            <strong>Connection issue</strong>
-            <span>{error}</span>
+            <strong>
+              Environmental service
+              temporarily unavailable
+            </strong>
+
+            <span>
+              {error}
+            </span>
           </div>
 
-          <button onClick={loadBishkek}>Retry demo</button>
+          <button
+            onClick={loadBishkek}
+          >
+            Retry
+          </button>
         </div>
       )}
 
       <section className="stats-strip">
         <StatPill
           label="Current AQI"
-          value={currentAQI !== null ? String(currentAQI) : "—"}
+          value={
+            currentAQI !== null
+              ? String(currentAQI)
+              : "—"
+          }
         />
+
         <StatPill
           label="PM2.5"
-          value={`${formatValue(measurement?.pm25)} µg/m³`}
+          value={`${formatValue(
+            measurement?.pm25
+          )} µg/m³`}
         />
+
         <StatPill
           label="Humidity"
-          value={`${formatValue(measurement?.humidity, 0)}%`}
+          value={`${formatValue(
+            measurement?.humidity,
+            0
+          )}%`}
         />
+
         <StatPill
           label="Forecast points"
-          value={String(forecastPoints.length || 0)}
+          value={String(
+            forecastPoints.length
+          )}
         />
       </section>
 
       <section className="dashboard-section">
         <div className="section-header">
           <div>
-            <span className="section-kicker">LIVE ENVIRONMENTAL SNAPSHOT</span>
-            <h2>Your air, decoded.</h2>
+            <span className="section-kicker">
+              LIVE ENVIRONMENTAL SNAPSHOT
+            </span>
+
+            <h2>
+              Your air, decoded.
+            </h2>
           </div>
 
           <p>
-            Current pollution and weather indicators from the
-            best available source near the selected location.
+            Current pollution and weather
+            indicators from the best available
+            source near the selected location.
           </p>
         </div>
 
         <div className="metric-grid">
           <Metric
             label="PM2.5"
-            value={formatValue(measurement?.pm25)}
+            value={formatValue(
+              measurement?.pm25
+            )}
             unit="µg/m³"
             description="Fine particles"
           />
+
           <Metric
             label="PM10"
-            value={formatValue(measurement?.pm10)}
+            value={formatValue(
+              measurement?.pm10
+            )}
             unit="µg/m³"
             description="Coarse particles"
           />
+
           <Metric
             label="NO₂"
-            value={formatValue(measurement?.no2)}
+            value={formatValue(
+              measurement?.no2
+            )}
             unit="µg/m³"
             description="Nitrogen dioxide"
           />
+
           <Metric
             label="O₃"
-            value={formatValue(measurement?.o3)}
+            value={formatValue(
+              measurement?.o3
+            )}
             unit="µg/m³"
             description="Ground-level ozone"
           />
+
           <Metric
             label="Temperature"
-            value={formatValue(measurement?.temperature)}
+            value={formatValue(
+              measurement?.temperature
+            )}
             unit="°C"
             description="Local weather"
           />
+
           <Metric
             label="Humidity"
-            value={formatValue(measurement?.humidity, 0)}
+            value={formatValue(
+              measurement?.humidity,
+              0
+            )}
             unit="%"
             description="Relative humidity"
           />
@@ -568,13 +985,20 @@ export default function Home() {
       <section className="forecast-section">
         <div className="section-header">
           <div>
-            <span className="section-kicker">PREDICTIVE LAYER</span>
-            <h2>What happens next?</h2>
+            <span className="section-kicker">
+              PREDICTIVE LAYER
+            </span>
+
+            <h2>
+              What happens next?
+            </h2>
           </div>
 
           <p>
-            A 72-hour baseline forecast generated from recent
-            pollution conditions and local environmental factors.
+            A 72-hour baseline forecast
+            generated from recent pollution
+            conditions and local environmental
+            factors.
           </p>
         </div>
 
@@ -582,16 +1006,22 @@ export default function Home() {
           <div className="chart-column">
             <div className="chart-heading">
               <div>
-                <span>AQI FORECAST</span>
-                <strong>Next 72 hours</strong>
+                <span>
+                  AQI FORECAST
+                </span>
+
+                <strong>
+                  Next 72 hours
+                </strong>
               </div>
 
               <div className="model-chip">
-                {forecast?.model?.name || "environmental_baseline"}
+                {forecast?.model?.name ||
+                  "environmental_baseline"}
               </div>
             </div>
 
-            {forecastPoints.length ? (
+            {forecastPoints.length > 0 ? (
               <>
                 <div className="chart-wrapper">
                   <div className="chart-grid-line top" />
@@ -611,8 +1041,17 @@ export default function Home() {
                         y1="0"
                         y2="1"
                       >
-                        <stop offset="0%" stopColor="#4ecbff" stopOpacity="0.30" />
-                        <stop offset="100%" stopColor="#4ecbff" stopOpacity="0" />
+                        <stop
+                          offset="0%"
+                          stopColor="#4ecbff"
+                          stopOpacity="0.30"
+                        />
+
+                        <stop
+                          offset="100%"
+                          stopColor="#4ecbff"
+                          stopOpacity="0"
+                        />
                       </linearGradient>
                     </defs>
 
@@ -634,38 +1073,72 @@ export default function Home() {
                 </div>
 
                 <div className="chart-labels">
-                  {forecastPoints.map((point) => (
-                    <span key={point.horizon_hours}>+{point.horizon_hours}h</span>
-                  ))}
+                  {forecastPoints.map(
+                    (point) => (
+                      <span
+                        key={
+                          point.horizon_hours
+                        }
+                      >
+                        +
+                        {point.horizon_hours}
+                        h
+                      </span>
+                    )
+                  )}
                 </div>
               </>
             ) : (
               <div className="forecast-loading">
-                Forecast is being prepared...
+                {loading
+                  ? attemptText
+                  : "Forecast is temporarily unavailable."}
               </div>
             )}
           </div>
 
           <div className="forecast-list">
-            {forecastPoints.map((point) => (
-              <div className="forecast-row" key={point.horizon_hours}>
-                <div>
-                  <span>+{point.horizon_hours} hours</span>
-                  <small>
-                    {point.confidence_score !== null
-                      ? `${Math.round(point.confidence_score * 100)}% confidence`
-                      : "Baseline estimate"}
-                  </small>
-                </div>
+            {forecastPoints.map(
+              (point) => (
+                <div
+                  className="forecast-row"
+                  key={
+                    point.horizon_hours
+                  }
+                >
+                  <div>
+                    <span>
+                      +
+                      {point.horizon_hours}{" "}
+                      hours
+                    </span>
 
-                <strong>
-                  {point.predicted_aqi !== null
-                    ? Math.round(point.predicted_aqi)
-                    : "—"}
-                  <small>AQI</small>
-                </strong>
-              </div>
-            ))}
+                    <small>
+                      {point.confidence_score !==
+                      null
+                        ? `${Math.round(
+                            point.confidence_score *
+                              100
+                          )}% confidence`
+                        : "Baseline estimate"}
+                    </small>
+                  </div>
+
+                  <strong>
+                    {point.predicted_aqi !==
+                    null
+                      ? Math.round(
+                          point.predicted_aqi
+                        )
+                      : "—"}
+
+                    <small>
+                      AQI
+                    </small>
+                  </strong>
+                </div>
+              )
+            )}
           </div>
         </div>
       </section>
@@ -673,13 +1146,21 @@ export default function Home() {
       <section className="map-section">
         <div className="section-header">
           <div>
-            <span className="section-kicker">LOCALITY MAP</span>
-            <h2>Where the data comes from.</h2>
+            <span className="section-kicker">
+              LOCALITY MAP
+            </span>
+
+            <h2>
+              Where the data comes
+              from.
+            </h2>
           </div>
 
           <p>
-            AIRPredict uses location-aware source matching and
-            then visualizes the current source region on the map.
+            AIRPredict uses location-aware
+            source matching and then
+            visualizes the current source
+            region on the map.
           </p>
         </div>
 
@@ -695,30 +1176,56 @@ export default function Home() {
 
           <div className="map-details">
             <div className="map-card">
-              <span>Source name</span>
-              <strong>{nearby?.source.name || "Environmental source"}</strong>
+              <span>
+                Source name
+              </span>
+
+              <strong>
+                {nearby?.source.name ||
+                  "Environmental source"}
+              </strong>
             </div>
 
             <div className="map-card">
-              <span>Provider</span>
-              <strong>{nearby?.source.provider || "—"}</strong>
+              <span>
+                Provider
+              </span>
+
+              <strong>
+                {nearby?.source.provider ||
+                  "—"}
+              </strong>
             </div>
 
             <div className="map-card">
-              <span>Coordinates</span>
+              <span>
+                Coordinates
+              </span>
+
               <strong>
                 {nearby
-                  ? `${nearby.source.latitude.toFixed(4)}, ${nearby.source.longitude.toFixed(4)}`
+                  ? `${nearby.source.latitude.toFixed(
+                      4
+                    )}, ${nearby.source.longitude.toFixed(
+                      4
+                    )}`
                   : `${BISHKEK.lat}, ${BISHKEK.lon}`}
               </strong>
             </div>
 
             <div className="map-card">
-              <span>Distance</span>
+              <span>
+                Distance
+              </span>
+
               <strong>
-                {nearby?.source.distance_km !== null &&
-                nearby?.source.distance_km !== undefined
-                  ? `${nearby.source.distance_km.toFixed(2)} km`
+                {nearby?.source.distance_km !==
+                  null &&
+                nearby?.source.distance_km !==
+                  undefined
+                  ? `${nearby.source.distance_km.toFixed(
+                      2
+                    )} km`
                   : "—"}
               </strong>
             </div>
@@ -729,8 +1236,14 @@ export default function Home() {
       <section className="process-section">
         <div className="section-header process-header">
           <div>
-            <span className="section-kicker">HOW AIRPREDICT WORKS</span>
-            <h2>From location to insight.</h2>
+            <span className="section-kicker">
+              HOW AIRPREDICT WORKS
+            </span>
+
+            <h2>
+              From location to
+              insight.
+            </h2>
           </div>
         </div>
 
@@ -757,9 +1270,13 @@ export default function Home() {
 
       <section className="impact-section">
         <div>
-          <span className="section-kicker">WHY IT MATTERS</span>
+          <span className="section-kicker">
+            WHY IT MATTERS
+          </span>
+
           <h2>
-            Air pollution is invisible.
+            Air pollution is
+            invisible.
             <br />
             Its impact isn&apos;t.
           </h2>
@@ -767,46 +1284,82 @@ export default function Home() {
 
         <div className="impact-copy">
           <p>
-            Environmental data often exists, but it is fragmented,
-            technical and difficult for everyday users to interpret.
+            Environmental data often exists,
+            but it is fragmented, technical
+            and difficult for everyday users
+            to interpret.
           </p>
 
           <p>
-            AIRPredict turns that data into a simple, local and
-            actionable experience.
+            AIRPredict turns that data into
+            a simple, local and actionable
+            experience.
           </p>
         </div>
       </section>
 
       <section className="source-section">
         <div>
-          <span className="section-kicker">CURRENT DATA SOURCE</span>
-          <h3>{nearby?.source.name || "Environmental source"}</h3>
+          <span className="section-kicker">
+            CURRENT DATA SOURCE
+          </span>
+
+          <h3>
+            {nearby?.source.name ||
+              "Environmental source"}
+          </h3>
+
           <p>
-            {nearby?.source.city || "Location"}
-            {nearby?.source.country ? `, ${nearby.source.country}` : ""}
+            {nearby?.source.city ||
+              "Location"}
+
+            {nearby?.source.country
+              ? `, ${nearby.source.country}`
+              : ""}
           </p>
         </div>
 
         <div className="source-stats">
           <div>
-            <span>Provider</span>
-            <strong>{nearby?.source.provider || "—"}</strong>
+            <span>
+              Provider
+            </span>
+
+            <strong>
+              {nearby?.source.provider ||
+                "—"}
+            </strong>
           </div>
 
           <div>
-            <span>Distance</span>
+            <span>
+              Distance
+            </span>
+
             <strong>
-              {nearby?.source.distance_km !== null &&
-              nearby?.source.distance_km !== undefined
-                ? `${nearby.source.distance_km.toFixed(2)} km`
+              {nearby?.source.distance_km !==
+                null &&
+              nearby?.source.distance_km !==
+                undefined
+                ? `${nearby.source.distance_km.toFixed(
+                    2
+                  )} km`
                 : "—"}
             </strong>
           </div>
 
           <div>
-            <span>Forecast</span>
-            <strong>{forecastPoints.length ? "Ready" : "Pending"}</strong>
+            <span>
+              Forecast
+            </span>
+
+            <strong>
+              {getForecastStatus(
+                forecastPoints.length,
+                loading,
+                error
+              )}
+            </strong>
           </div>
         </div>
       </section>
@@ -819,14 +1372,20 @@ export default function Home() {
           </div>
 
           <div>
-            <strong>AIRPredict</strong>
-            <small>Atmospheric intelligence</small>
+            <strong>
+              AIRPredict
+            </strong>
+
+            <small>
+              Atmospheric intelligence
+            </small>
           </div>
         </div>
 
         <p>
-          Built to make local air-quality information clearer,
-          faster and more usable.
+          Built to make local air-quality
+          information clearer, faster and
+          more usable.
         </p>
       </footer>
     </main>
@@ -847,16 +1406,26 @@ function Metric({
   return (
     <article className="metric-card">
       <div className="metric-card-top">
-        <span>{label}</span>
+        <span>
+          {label}
+        </span>
+
         <div className="metric-indicator" />
       </div>
 
       <div className="metric-value">
-        <strong>{value}</strong>
-        <small>{unit}</small>
+        <strong>
+          {value}
+        </strong>
+
+        <small>
+          {unit}
+        </small>
       </div>
 
-      <p>{description}</p>
+      <p>
+        {description}
+      </p>
     </article>
   );
 }
@@ -872,10 +1441,19 @@ function ProcessCard({
 }) {
   return (
     <article className="process-card">
-      <span className="process-number">{number}</span>
+      <span className="process-number">
+        {number}
+      </span>
+
       <div className="process-line" />
-      <h3>{title}</h3>
-      <p>{text}</p>
+
+      <h3>
+        {title}
+      </h3>
+
+      <p>
+        {text}
+      </p>
     </article>
   );
 }
@@ -889,8 +1467,13 @@ function StatPill({
 }) {
   return (
     <div className="stat-pill">
-      <span>{label}</span>
-      <strong>{value}</strong>
+      <span>
+        {label}
+      </span>
+
+      <strong>
+        {value}
+      </strong>
     </div>
   );
 }
@@ -904,9 +1487,14 @@ function LocationIcon() {
       fill="none"
       stroke="currentColor"
       strokeWidth="1.8"
+      aria-hidden="true"
     >
       <path d="M12 21s6-5.2 6-11a6 6 0 1 0-12 0c0 5.8 6 11 6 11Z" />
-      <circle cx="12" cy="10" r="2.2" />
+      <circle
+        cx="12"
+        cy="10"
+        r="2.2"
+      />
     </svg>
   );
 }
@@ -920,6 +1508,7 @@ function ArrowIcon() {
       fill="none"
       stroke="currentColor"
       strokeWidth="1.8"
+      aria-hidden="true"
     >
       <path d="M5 12h14" />
       <path d="m14 7 5 5-5 5" />
@@ -936,6 +1525,7 @@ function ForecastIcon() {
       fill="none"
       stroke="currentColor"
       strokeWidth="1.8"
+      aria-hidden="true"
     >
       <path d="M4 18 9 13l3 3 7-8" />
       <path d="M15 8h4v4" />
