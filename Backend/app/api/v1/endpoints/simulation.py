@@ -1,3 +1,4 @@
+from app.services.aqi_calculator import calculate_us_epa_aqi
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -57,58 +58,6 @@ class SimulationPayload(BaseModel):
 # AQI HELPER
 # =========================================================
 
-def _pm25_to_aqi(
-    pm25: Optional[float],
-) -> Optional[float]:
-
-    if pm25 is None:
-        return None
-
-    concentration = max(
-        0.0,
-        float(pm25),
-    )
-
-    breakpoints = [
-        (0.0, 9.0, 0, 50),
-        (9.1, 35.4, 51, 100),
-        (35.5, 55.4, 101, 150),
-        (55.5, 125.4, 151, 200),
-        (125.5, 225.4, 201, 300),
-        (225.5, 325.4, 301, 500),
-    ]
-
-    for (
-        concentration_low,
-        concentration_high,
-        aqi_low,
-        aqi_high,
-    ) in breakpoints:
-
-        if (
-            concentration_low
-            <= concentration
-            <= concentration_high
-        ):
-            aqi = (
-                (aqi_high - aqi_low)
-                / (
-                    concentration_high
-                    - concentration_low
-                )
-                * (
-                    concentration
-                    - concentration_low
-                )
-                + aqi_low
-            )
-
-            return round(
-                min(aqi, 500),
-                1,
-            )
-
-    return 500.0
 
 
 # =========================================================
@@ -186,27 +135,11 @@ def simulate_environmental_scenario(
     # not validated atmospheric physics.
     #
 
-    traffic_change = (
-        payload.traffic_density_modifier
-        - 1.0
-    )
+    traffic_change = payload.traffic_density_modifier - 1.0
+    industry_change = payload.industrial_emissions_modifier - 1.0
 
-    industry_change = (
-        payload.industrial_emissions_modifier
-        - 1.0
-    )
-
-    traffic_effect = (
-        current_pm25
-        * traffic_change
-        * 0.15
-    )
-
-    industry_effect = (
-        current_pm25
-        * industry_change
-        * 0.20
-    )
+    traffic_effect = current_pm25 * traffic_change * 0.15
+    industry_effect = current_pm25 * industry_change * 0.20
 
     source_adjusted_pm25 = (
         current_pm25
@@ -215,126 +148,15 @@ def simulate_environmental_scenario(
     )
 
     # Higher wind generally improves dispersion.
-    wind_effect = (
-        1.0
-        / max(
-            payload.wind_speed_modifier,
-            0.2,
-        )
-    )
+    wind_effect = 1.0 / max(payload.wind_speed_modifier, 0.2)
 
     # Prevent extreme scenario amplification.
-    wind_effect = min(
-        max(
-            wind_effect,
-            0.55,
-        ),
-        2.0,
-    )
+    wind_effect = min(max(wind_effect, 0.55), 2.0)
 
-    simulated_pm25 = max(
-        0.0,
-        source_adjusted_pm25
-        * wind_effect,
-    )
+    simulated_pm25 = max(0.0, source_adjusted_pm25 * wind_effect)
 
-    baseline_aqi = _pm25_to_aqi(
-        current_pm25
-    )
-
-    simulated_aqi = _pm25_to_aqi(
-        simulated_pm25
-    )
-
-    delta_aqi = None
-
-    if (
-        baseline_aqi is not None
-        and simulated_aqi is not None
-    ):
-        delta_aqi = round(
-            simulated_aqi
-            - baseline_aqi,
-            1,
-        )
-
-    if delta_aqi is None:
-        impact_level = "unknown"
-
-    elif delta_aqi >= 40:
-        impact_level = "strong_increase"
-
-    elif delta_aqi >= 10:
-        impact_level = "moderate_increase"
-
-    elif delta_aqi <= -40:
-        impact_level = "strong_decrease"
-
-    elif delta_aqi <= -10:
-        impact_level = "moderate_decrease"
-
-    else:
-        impact_level = "small_change"
-
-    return {
-        "station": {
-            "id": station.id,
-            "name": station.name,
-            "city": station.city,
-            "country": station.country,
-        },
-
-        "baseline": {
-            "pm25": round(
-                current_pm25,
-                2,
-            ),
-
-            "aqi": baseline_aqi,
-        },
-
-        "scenario": {
-            "wind_speed_modifier": (
-                payload.wind_speed_modifier
-            ),
-
-            "traffic_density_modifier": (
-                payload.traffic_density_modifier
-            ),
-
-            "industrial_emissions_modifier": (
-                payload.industrial_emissions_modifier
-            ),
-        },
-
-        "result": {
-            "simulated_pm25": round(
-                simulated_pm25,
-                2,
-            ),
-
-            "simulated_aqi": (
-                simulated_aqi
-            ),
-
-            "delta_aqi": (
-                delta_aqi
-            ),
-
-            "impact_level": (
-                impact_level
-            ),
-        },
-
-        "method": "prototype_scenario_estimator",
-
-        "disclaimer": (
-            "This result is a simplified what-if estimate "
-            "and is not a validated atmospheric forecast."
-        ),
-    }
-
-
+    baseline_aqi = calculate_us_epa_aqi(pm25=current_pm25).aqi
+    simulated_aqi = calculate_us_epa_aqi(pm25=simulated_pm25).aqi
 # =========================================================
 # LOCATION CONTEXT
 # =========================================================
@@ -397,9 +219,13 @@ def get_location_context(
         else None
     )
 
-    aqi = _pm25_to_aqi(
-        pm25
-    )
+    aqi = calculate_us_epa_aqi(
+        pm25=latest.pm25,
+        pm10=latest.pm10,
+        no2=latest.no2,
+        co=latest.co,
+        o3=latest.o3,
+    ).aqi
 
     # This is rule-based context,
     # not an AI-generated explanation.

@@ -79,3 +79,11 @@ def health():
         "scheduler_enabled": settings.SCHEDULER_ENABLED,
         "scheduler_running": scheduler.running,
     }
+
+from app.api.v1.endpoints import analytics, cron, gis, simulation
+# ...
+app.include_router(
+    cron.router,
+    prefix=f"{settings.API_V1_STR}/cron",
+    tags=["Cron"],
+)

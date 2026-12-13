@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import atan2, cos, radians, sin, sqrt
 from typing import Any, Optional
 
+import asyncio
 import httpx
 from geoalchemy2.elements import WKTElement
 from sqlalchemy.orm import Session
@@ -12,209 +13,274 @@ from app.models.gis_models import (
     EnvironmentalStation,
     StationMeasurement,
 )
+from app.services.aqi_calculator import iaqi_to_ugm3
 
 
 class ProductionDataPipeline:
     """
-    AIRPredict environmental data pipeline.
+    Multi-source environmental data ingestion pipeline.
 
-    Main workflow:
-    1. Receive user latitude and longitude.
-    2. Try to find environmental data near the user.
-    3. Try WAQI first for a real monitoring station.
-    4. Reject the WAQI station if it is too far away.
-    5. Fall back to OpenWeather data for the user's coordinates.
-    6. Store the environmental source and measurement in PostgreSQL.
+    Queries physical sensor networks (OpenAQ v3, WAQI) and modeled grid
+    fallback (OpenWeather), ranks candidates by observation freshness,
+    source reliability, pollutant completeness, and distance, and enriches
+    meteorology via Open-Meteo.
     """
 
     def __init__(self, db_session: Session):
         self.db = db_session
-
-    # =========================================================
-    # MAIN PIPELINE
-    # =========================================================
 
     async def run_pipeline_for_coordinate(
         self,
         lat: float,
         lon: float,
         city_name: Optional[str] = None,
-    ) -> bool:
+    ) -> Optional[EnvironmentalStation]:
         location_label = city_name or f"{lat:.4f},{lon:.4f}"
+        logger.info(f"AIRPredict multi-source pipeline started for {location_label}")
 
-        logger.info(
-            f"AIRPredict pipeline started for {location_label}"
-        )
-
-        raw_data = await self._fetch_cascade(
-            lat=lat,
-            lon=lon,
-        )
-
-        if raw_data is None:
-            logger.error(
-                f"No environmental provider returned usable data "
-                f"for {location_label}."
-            )
-            return False
+        best_candidate = await self._fetch_best_source(lat=lat, lon=lon)
+        if best_candidate is None:
+            logger.error(f"No usable environmental source found for {location_label}")
+            return None
 
         try:
-            self._write_to_database(
-                raw_data=raw_data,
+            station = self._write_to_database(
+                raw_data=best_candidate,
                 requested_lat=lat,
                 requested_lon=lon,
                 fallback_city_name=city_name,
             )
-
             logger.info(
-                f"AIRPredict pipeline successfully completed "
-                f"for {location_label}. "
-                f"Provider: {raw_data['provider_name']}"
+                f"Pipeline completed for {location_label} -> "
+                f"provider={best_candidate['provider_name']}, "
+                f"type={best_candidate['source_type']}, "
+                f"observed_at={best_candidate['observed_at'].isoformat()}"
             )
-
-            return True
-
+            return station
         except Exception:
             self.db.rollback()
-
-            logger.exception(
-                f"Database write failed for {location_label}."
-            )
-
-            return False
+            logger.exception(f"Database write failed for {location_label}")
+            return None
 
     # =========================================================
-    # PROVIDER CASCADE
+    # CANDIDATE GATHERING & RANKING
     # =========================================================
 
-    async def _fetch_cascade(
+    async def _fetch_best_source(
         self,
         lat: float,
         lon: float,
     ) -> Optional[dict[str, Any]]:
-        """
-        Provider priority:
-
-        1. WAQI
-           Try to find a real monitoring station.
-
-           The station is accepted only when it is within
-           NEAREST_STATION_RADIUS_KM of the user's coordinates.
-
-        2. OpenWeather
-           Used as a geographic grid/model fallback when a suitable
-           physical station is not available.
-        """
-
-        timeout = httpx.Timeout(
-            10.0,
-            connect=5.0,
-        )
+        timeout = httpx.Timeout(12.0, connect=5.0)
+        now = datetime.now(timezone.utc)
 
         async with httpx.AsyncClient(timeout=timeout) as client:
+            tasks = [
+                self._fetch_openaq_v3(client, lat, lon),
+                self._fetch_waqi(client, lat, lon),
+                self._fetch_openweather(client, lat, lon),
+                self._fetch_open_meteo_current(client, lat, lon),
+            ]
+            openaq_res, waqi_res, ow_res, meteo_res = await asyncio.gather(
+                *tasks, return_exceptions=True
+            )
 
-            # =================================================
-            # 1. WAQI REAL STATION
-            # =================================================
+        candidates: list[dict[str, Any]] = []
+        for res in (openaq_res, waqi_res, ow_res):
+            if isinstance(res, dict):
+                candidates.append(res)
 
-            if settings.WAQI_API_KEY:
-                waqi_data = await self._fetch_waqi(
-                    client=client,
-                    lat=lat,
-                    lon=lon,
-                )
+        if not candidates:
+            return None
 
-                if waqi_data is not None:
-                    station_lat = waqi_data.get(
-                        "station_latitude"
-                    )
+        meteo = meteo_res if isinstance(meteo_res, dict) else {}
 
-                    station_lon = waqi_data.get(
-                        "station_longitude"
-                    )
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for cand in candidates:
+            # Обогащаем погодой из Open-Meteo, если провайдер не отдал метеоданные
+            for field in (
+                "temperature",
+                "humidity",
+                "wind_speed",
+                "wind_direction",
+                "pressure",
+                "precipitation",
+            ):
+                if cand.get(field) is None and meteo.get(field) is not None:
+                    cand[field] = meteo[field]
 
-                    if (
-                        station_lat is not None
-                        and station_lon is not None
-                    ):
-                        distance_km = (
-                            self._haversine_distance_km(
-                                lat1=lat,
-                                lon1=lon,
-                                lat2=float(station_lat),
-                                lon2=float(station_lon),
-                            )
-                        )
+            score = self._score_candidate(cand, lat, lon, now)
+            if score > -900:
+                scored.append((score, cand))
 
-                        logger.info(
-                            f"WAQI station found: "
-                            f"{waqi_data.get('station_name')}. "
-                            f"Distance: {distance_km:.2f} km."
-                        )
+        if not scored:
+            return None
 
-                        if (
-                            distance_km
-                            <= settings.NEAREST_STATION_RADIUS_KM
-                        ):
-                            logger.info(
-                                "WAQI station accepted."
-                            )
+        scored.sort(key=lambda item: item[0], reverse=True)
+        winner = scored[0][1]
+        return winner
 
-                            return waqi_data
+    def _score_candidate(
+        self,
+        cand: dict[str, Any],
+        req_lat: float,
+        req_lon: float,
+        now: datetime,
+    ) -> float:
+        s_lat = cand.get("station_latitude")
+        s_lon = cand.get("station_longitude")
+        if s_lat is None or s_lon is None:
+            return -1000.0
 
-                        logger.warning(
-                            f"WAQI station rejected because it is "
-                            f"{distance_km:.2f} km away. "
-                            f"Maximum allowed distance: "
-                            f"{settings.NEAREST_STATION_RADIUS_KM:.2f} km. "
-                            f"Trying OpenWeather fallback."
-                        )
+        dist_km = self._haversine_distance_km(req_lat, req_lon, float(s_lat), float(s_lon))
+        if dist_km > settings.NEAREST_STATION_RADIUS_KM:
+            return -1000.0
 
-                    else:
-                        logger.warning(
-                            "WAQI returned a station without valid "
-                            "coordinates. Trying OpenWeather fallback."
-                        )
+        observed_at: datetime = cand["observed_at"]
+        age_minutes = max(0.0, (now - observed_at).total_seconds() / 60.0)
 
-            else:
-                logger.warning(
-                    "WAQI_API_KEY is not configured."
-                )
+        score = 0.0
+        # 1. Приоритет физического датчика над модельной сеткой
+        if cand.get("source_type") == "sensor":
+            score += 50.0
+        else:
+            score += 20.0
 
-            # =================================================
-            # 2. OPENWEATHER FALLBACK
-            # =================================================
+        # 2. Штраф за возраст наблюдения
+        if age_minutes <= 60:
+            score += 30.0
+        elif age_minutes <= settings.MAX_OBSERVATION_AGE_MINUTES:
+            score += 10.0 - (age_minutes / 30.0)
+        else:
+            # Устаревший датчик уступает актуальной модели, но сохраняется если других нет
+            score -= 45.0
 
-            if settings.OPENWEATHER_API_KEY:
-                openweather_data = (
-                    await self._fetch_openweather(
-                        client=client,
-                        lat=lat,
-                        lon=lon,
-                    )
-                )
+        # 3. Наличие PM2.5 и полнота загрязнителей
+        if cand.get("pm25") is not None:
+            score += 25.0
+        else:
+            score -= 30.0
 
-                if openweather_data is not None:
-                    logger.info(
-                        "OpenWeather fallback accepted for "
-                        f"{lat:.4f},{lon:.4f}."
-                    )
+        for p in ("pm10", "no2", "co", "o3"):
+            if cand.get(p) is not None:
+                score += 2.5
 
-                    return openweather_data
-
-            else:
-                logger.warning(
-                    "OPENWEATHER_API_KEY is not configured."
-                )
-
-        logger.error(
-            "All environmental providers failed."
-        )
-
-        return None
+        # 4. Близость к пользователю
+        score -= dist_km * 0.4
+        return score
 
     # =========================================================
-    # WAQI
+    # 1. OPENAQ V3 (PHYSICAL SENSORS)
+    # =========================================================
+
+    async def _fetch_openaq_v3(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+    ) -> Optional[dict[str, Any]]:
+        if not settings.OPENAQ_API_KEY:
+            return None
+
+        headers = {"X-API-Key": settings.OPENAQ_API_KEY}
+        radius_m = int(min(settings.NEAREST_STATION_RADIUS_KM * 1000, 25000))
+
+        try:
+            loc_resp = await client.get(
+                "https://api.openaq.org/v3/locations",
+                params={
+                    "coordinates": f"{lat:.5f},{lon:.5f}",
+                    "radius": radius_m,
+                    "limit": 5,
+                },
+                headers=headers,
+            )
+            if loc_resp.status_code != 200:
+                return None
+
+            locations = loc_resp.json().get("results") or []
+            if not locations:
+                return None
+
+            now = datetime.now(timezone.utc)
+            best_loc = None
+            best_dt = None
+
+            for loc in locations:
+                dt_last_raw = (loc.get("datetimeLast") or {}).get("utc")
+                if not dt_last_raw:
+                    continue
+                dt_last = self._parse_iso_utc(dt_last_raw)
+                if dt_last is None:
+                    continue
+                if (now - dt_last).total_seconds() <= settings.MAX_OBSERVATION_AGE_MINUTES * 60:
+                    if best_dt is None or dt_last > best_dt:
+                        best_dt = dt_last
+                        best_loc = loc
+
+            if best_loc is None or best_dt is None:
+                return None
+
+            loc_id = best_loc["id"]
+            sensor_map: dict[int, str] = {}
+            for s in best_loc.get("sensors") or []:
+                param_name = ((s.get("parameter") or {}).get("name") or "").lower()
+                if param_name in ("pm25", "pm10", "no2", "co", "o3"):
+                    sensor_map[s["id"]] = param_name
+
+            latest_resp = await client.get(
+                f"https://api.openaq.org/v3/locations/{loc_id}/latest",
+                headers=headers,
+            )
+            if latest_resp.status_code != 200:
+                return None
+
+            pollutants: dict[str, Optional[float]] = {
+                "pm25": None,
+                "pm10": None,
+                "no2": None,
+                "co": None,
+                "o3": None,
+            }
+            latest_obs_dt = best_dt
+
+            for item in latest_resp.json().get("results") or []:
+                sid = item.get("sensorsId")
+                param = sensor_map.get(sid)
+                val = self._safe_float(item.get("value"))
+                if param and val is not None:
+                    pollutants[param] = val
+                    obs_raw = (item.get("datetime") or {}).get("utc")
+                    parsed = self._parse_iso_utc(obs_raw)
+                    if parsed and parsed > latest_obs_dt:
+                        latest_obs_dt = parsed
+
+            coords = best_loc.get("coordinates") or {}
+            s_lat = self._safe_float(coords.get("latitude"))
+            s_lon = self._safe_float(coords.get("longitude"))
+            if s_lat is None or s_lon is None:
+                return None
+
+            return {
+                "provider_name": "openaq",
+                "source_type": "sensor",
+                "external_id": f"openaq_{loc_id}",
+                "station_name": best_loc.get("name") or f"OpenAQ Station #{loc_id}",
+                "station_latitude": s_lat,
+                "station_longitude": s_lon,
+                "city": best_loc.get("locality"),
+                "country": (best_loc.get("country") or {}).get("code"),
+                "observed_at": latest_obs_dt,
+                "fetched_at": now,
+                **pollutants,
+                "provider_aqi": None,
+            }
+        except Exception as exc:
+            logger.warning(f"OpenAQ v3 fetch warning: {exc}")
+            return None
+
+    # =========================================================
+    # 2. WAQI (PHYSICAL STATIONS + IAQI CONVERSION)
     # =========================================================
 
     async def _fetch_waqi(
@@ -223,153 +289,91 @@ class ProductionDataPipeline:
         lat: float,
         lon: float,
     ) -> Optional[dict[str, Any]]:
-        """
-        Try to locate the monitoring station returned by WAQI
-        for the requested coordinates.
-
-        Important:
-        WAQI IAQI pollutant values are not blindly stored here
-        as raw concentration values because they should not be
-        assumed to be µg/m³ without proper unit interpretation.
-
-        For now WAQI is primarily used for physical station
-        discovery and metadata.
-        """
+        if not settings.WAQI_API_KEY:
+            return None
 
         try:
-            response = await client.get(
+            resp = await client.get(
                 f"https://api.waqi.info/feed/geo:{lat};{lon}/",
-                params={
-                    "token": settings.WAQI_API_KEY,
-                },
+                params={"token": settings.WAQI_API_KEY},
             )
-
-            response.raise_for_status()
-
-            payload = response.json()
-
+            resp.raise_for_status()
+            payload = resp.json()
             if payload.get("status") != "ok":
-                logger.warning(
-                    "WAQI returned status: "
-                    f"{payload.get('status')}"
-                )
-
                 return None
 
-            data = payload.get("data")
-
-            if not isinstance(data, dict):
-                logger.warning(
-                    "WAQI response does not contain valid data."
-                )
-
-                return None
-
+            data = payload.get("data") or {}
             station_info = data.get("city") or {}
-
-            station_geo = (
-                station_info.get("geo") or []
-            )
-
-            if (
-                not isinstance(station_geo, list)
-                or len(station_geo) < 2
-            ):
-                logger.warning(
-                    "WAQI station does not contain GPS coordinates."
-                )
-
+            geo = station_info.get("geo") or []
+            if len(geo) < 2:
                 return None
 
-            try:
-                station_lat = float(
-                    station_geo[0]
-                )
+            s_lat, s_lon = float(geo[0]), float(geo[1])
+            now = datetime.now(timezone.utc)
 
-                station_lon = float(
-                    station_geo[1]
-                )
+            # Извлекаем реальное время наблюдения
+            time_info = data.get("time") or {}
+            observed_at = None
+            if time_info.get("iso"):
+                observed_at = self._parse_iso_utc(time_info["iso"])
+            elif time_info.get("v"):
+                try:
+                    observed_at = datetime.fromtimestamp(float(time_info["v"]), tz=timezone.utc)
+                except (TypeError, ValueError):
+                    observed_at = None
 
-            except (TypeError, ValueError):
-                logger.warning(
-                    "WAQI station coordinates are invalid."
-                )
-
+            if observed_at is None:
                 return None
 
-            station_name = (
-                station_info.get("name")
-                or "WAQI Monitoring Station"
-            )
+            iaqi = data.get("iaqi") or {}
+
+            def get_iaqi_val(key: str) -> Optional[float]:
+                node = iaqi.get(key)
+                if isinstance(node, dict):
+                    return self._safe_float(node.get("v"))
+                return None
+
+            pm25 = iaqi_to_ugm3("pm25", get_iaqi_val("pm25"))
+            pm10 = iaqi_to_ugm3("pm10", get_iaqi_val("pm10"))
+            no2 = iaqi_to_ugm3("no2", get_iaqi_val("no2"))
+            co = iaqi_to_ugm3("co", get_iaqi_val("co"))
+            o3 = iaqi_to_ugm3("o3", get_iaqi_val("o3"))
 
             station_id = data.get("idx")
-
-            if station_id is not None:
-                external_id = (
-                    f"waqi_{station_id}"
-                )
-
-            else:
-                external_id = (
-                    f"waqi_"
-                    f"{station_lat:.5f}_"
-                    f"{station_lon:.5f}"
-                )
+            external_id = (
+                f"waqi_{station_id}"
+                if station_id is not None
+                else f"waqi_{s_lat:.5f}_{s_lon:.5f}"
+            )
 
             return {
                 "provider_name": "waqi",
-
+                "source_type": "sensor",
                 "external_id": external_id,
-
-                "station_name": station_name,
-
-                "station_latitude": station_lat,
-                "station_longitude": station_lon,
-
+                "station_name": station_info.get("name") or "WAQI Station",
+                "station_latitude": s_lat,
+                "station_longitude": s_lon,
                 "city": None,
                 "country": None,
-
-                # These remain None until we have a provider
-                # whose units are safely normalized.
-                "pm25": None,
-                "pm10": None,
-                "no2": None,
-                "co": None,
-                "o3": None,
-
-                "temperature": None,
-                "humidity": None,
-                "wind_speed": None,
-
-                "provider_aqi": data.get("aqi"),
-
-                "is_grid_source": False,
+                "observed_at": observed_at,
+                "fetched_at": now,
+                "pm25": pm25,
+                "pm10": pm10,
+                "no2": no2,
+                "co": co,
+                "o3": o3,
+                "temperature": get_iaqi_val("t"),
+                "humidity": get_iaqi_val("h"),
+                "wind_speed": get_iaqi_val("w"),
+                "pressure": get_iaqi_val("p"),
+                "provider_aqi": self._safe_float(data.get("aqi")),
             }
-
-        except httpx.HTTPStatusError as exc:
-            logger.warning(
-                f"WAQI HTTP error: "
-                f"{exc.response.status_code}"
-            )
-
-            return None
-
-        except httpx.RequestError as exc:
-            logger.warning(
-                f"WAQI network error: {exc}"
-            )
-
-            return None
-
-        except Exception:
-            logger.exception(
-                "Unexpected WAQI provider failure."
-            )
-
+        except Exception as exc:
+            logger.warning(f"WAQI fetch warning: {exc}")
             return None
 
     # =========================================================
-    # OPENWEATHER
+    # 3. OPENWEATHER (MODELED GRID FALLBACK)
     # =========================================================
 
     async def _fetch_openweather(
@@ -378,21 +382,11 @@ class ProductionDataPipeline:
         lat: float,
         lon: float,
     ) -> Optional[dict[str, Any]]:
-        """
-        Retrieve air-pollution and weather data for the user's
-        geographic coordinates.
-
-        OpenWeather is treated as a grid/model environmental
-        source rather than a physical monitoring station.
-        """
+        if not settings.OPENWEATHER_API_KEY:
+            return None
 
         try:
-
-            # =================================================
-            # AIR POLLUTION
-            # =================================================
-
-            air_response = await client.get(
+            air_resp = await client.get(
                 "https://api.openweathermap.org/data/2.5/air_pollution",
                 params={
                     "lat": lat,
@@ -400,36 +394,24 @@ class ProductionDataPipeline:
                     "appid": settings.OPENWEATHER_API_KEY,
                 },
             )
-
-            air_response.raise_for_status()
-
-            air_payload = air_response.json()
-
-            air_items = (
-                air_payload.get("list") or []
-            )
-
+            air_resp.raise_for_status()
+            air_items = air_resp.json().get("list") or []
             if not air_items:
-                logger.warning(
-                    "OpenWeather returned no air-pollution data."
-                )
-
                 return None
 
             air_item = air_items[0]
+            components = air_item.get("components") or {}
+            now = datetime.now(timezone.utc)
 
-            if not isinstance(air_item, dict):
-                return None
-
-            components = (
-                air_item.get("components") or {}
+            # Реальное время модели из dt
+            dt_unix = air_item.get("dt")
+            observed_at = (
+                datetime.fromtimestamp(float(dt_unix), tz=timezone.utc)
+                if dt_unix is not None
+                else now
             )
 
-            # =================================================
-            # WEATHER
-            # =================================================
-
-            weather_response = await client.get(
+            weather_resp = await client.get(
                 "https://api.openweathermap.org/data/2.5/weather",
                 params={
                     "lat": lat,
@@ -438,127 +420,78 @@ class ProductionDataPipeline:
                     "units": "metric",
                 },
             )
+            weather_payload = weather_resp.json() if weather_resp.status_code == 200 else {}
+            main = weather_payload.get("main") or {}
+            wind = weather_payload.get("wind") or {}
+            city_name = weather_payload.get("name") or "Grid Location"
+            country = (weather_payload.get("sys") or {}).get("country")
 
-            weather_response.raise_for_status()
-
-            weather_payload = (
-                weather_response.json()
-            )
-
-            main = (
-                weather_payload.get("main") or {}
-            )
-
-            wind = (
-                weather_payload.get("wind") or {}
-            )
-
-            city_name = (
-                weather_payload.get("name")
-                or "Unknown location"
-            )
-
-            country = (
-                (weather_payload.get("sys") or {})
-                .get("country")
-            )
-
-            # Round coordinates so that nearby requests do not
-            # create thousands of almost-identical grid records.
-            grid_lat = round(
-                float(lat),
-                3,
-            )
-
-            grid_lon = round(
-                float(lon),
-                3,
-            )
-
-            external_id = (
-                f"openweather_grid_"
-                f"{grid_lat}_{grid_lon}"
-            )
+            grid_lat = round(float(lat), 3)
+            grid_lon = round(float(lon), 3)
 
             return {
                 "provider_name": "openweather",
-
-                "external_id": external_id,
-
-                "station_name": (
-                    f"OpenWeather Grid - {city_name}"
-                ),
-
+                "source_type": "modeled",
+                "external_id": f"openweather_grid_{grid_lat}_{grid_lon}",
+                "station_name": f"OpenWeather Grid - {city_name}",
                 "station_latitude": grid_lat,
                 "station_longitude": grid_lon,
-
                 "city": city_name,
                 "country": country,
-
-                "pm25": self._safe_float(
-                    components.get("pm2_5")
-                ),
-
-                "pm10": self._safe_float(
-                    components.get("pm10")
-                ),
-
-                "no2": self._safe_float(
-                    components.get("no2")
-                ),
-
-                "co": self._safe_float(
-                    components.get("co")
-                ),
-
-                "o3": self._safe_float(
-                    components.get("o3")
-                ),
-
-                "temperature": self._safe_float(
-                    main.get("temp")
-                ),
-
-                "humidity": self._safe_float(
-                    main.get("humidity")
-                ),
-
-                "wind_speed": self._safe_float(
-                    wind.get("speed")
-                ),
-
-                "provider_aqi": (
-                    (air_item.get("main") or {})
-                    .get("aqi")
-                ),
-
-                "is_grid_source": True,
+                "observed_at": observed_at,
+                "fetched_at": now,
+                "pm25": self._safe_float(components.get("pm2_5")),
+                "pm10": self._safe_float(components.get("pm10")),
+                "no2": self._safe_float(components.get("no2")),
+                "co": self._safe_float(components.get("co")),
+                "o3": self._safe_float(components.get("o3")),
+                "temperature": self._safe_float(main.get("temp")),
+                "humidity": self._safe_float(main.get("humidity")),
+                "wind_speed": self._safe_float(wind.get("speed")),
+                "wind_direction": self._safe_float(wind.get("deg")),
+                "pressure": self._safe_float(main.get("pressure")),
+                "provider_aqi": self._safe_float((air_item.get("main") or {}).get("aqi")),
             }
-
-        except httpx.HTTPStatusError as exc:
-            logger.warning(
-                f"OpenWeather HTTP error: "
-                f"{exc.response.status_code}"
-            )
-
-            return None
-
-        except httpx.RequestError as exc:
-            logger.warning(
-                f"OpenWeather network error: {exc}"
-            )
-
-            return None
-
-        except Exception:
-            logger.exception(
-                "Unexpected OpenWeather provider failure."
-            )
-
+        except Exception as exc:
+            logger.warning(f"OpenWeather fetch warning: {exc}")
             return None
 
     # =========================================================
-    # DATABASE WRITE
+    # 4. OPEN-METEO CURRENT WEATHER (FREE, NO KEY)
+    # =========================================================
+
+    async def _fetch_open_meteo_current(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+    ) -> dict[str, Optional[float]]:
+        try:
+            resp = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,relative_humidity_2m,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m",
+                    "wind_speed_unit": "ms",
+                },
+            )
+            if resp.status_code != 200:
+                return {}
+            curr = resp.json().get("current") or {}
+            return {
+                "temperature": self._safe_float(curr.get("temperature_2m")),
+                "humidity": self._safe_float(curr.get("relative_humidity_2m")),
+                "precipitation": self._safe_float(curr.get("precipitation")),
+                "pressure": self._safe_float(curr.get("surface_pressure")),
+                "wind_speed": self._safe_float(curr.get("wind_speed_10m")),
+                "wind_direction": self._safe_float(curr.get("wind_direction_10m")),
+            }
+        except Exception:
+            return {}
+
+    # =========================================================
+    # DATABASE WRITE WITH DEDUPLICATION
     # =========================================================
 
     def _write_to_database(
@@ -567,237 +500,108 @@ class ProductionDataPipeline:
         requested_lat: float,
         requested_lon: float,
         fallback_city_name: Optional[str],
-    ) -> None:
-        """
-        Create or update the environmental source and insert
-        a new measurement.
-        """
-
-        external_id = raw_data.get(
-            "external_id"
-        )
-
-        if not external_id:
-            raise ValueError(
-                "Environmental provider did not return "
-                "an external_id."
-            )
-
-        provider_name = raw_data.get(
-            "provider_name"
-        )
-
-        if not provider_name:
-            raise ValueError(
-                "Environmental provider name is missing."
-            )
+    ) -> EnvironmentalStation:
+        external_id = raw_data["external_id"]
+        provider_name = raw_data["provider_name"]
+        source_type = raw_data.get("source_type", "unknown")
+        observed_at: datetime = raw_data["observed_at"]
+        fetched_at: datetime = raw_data.get("fetched_at") or datetime.now(timezone.utc)
 
         station = (
             self.db.query(EnvironmentalStation)
-            .filter(
-                EnvironmentalStation.external_id
-                == external_id
-            )
+            .filter(EnvironmentalStation.external_id == external_id)
             .first()
         )
 
-        station_latitude = raw_data.get(
-            "station_latitude"
-        )
-
-        station_longitude = raw_data.get(
-            "station_longitude"
-        )
-
-        if station_latitude is None:
-            station_latitude = requested_lat
-
-        if station_longitude is None:
-            station_longitude = requested_lon
-
-        station_latitude = float(
-            station_latitude
-        )
-
-        station_longitude = float(
-            station_longitude
-        )
-
-        if not -90 <= station_latitude <= 90:
-            raise ValueError(
-                "Invalid station latitude."
-            )
-
-        if not -180 <= station_longitude <= 180:
-            raise ValueError(
-                "Invalid station longitude."
-            )
-
-        wkt_point = (
-            f"POINT("
-            f"{station_longitude} "
-            f"{station_latitude}"
-            f")"
-        )
-
-        now = datetime.now(
-            timezone.utc
-        )
-
-        city = (
-            raw_data.get("city")
-            or fallback_city_name
-        )
-
-        # =====================================================
-        # CREATE STATION/SOURCE
-        # =====================================================
+        s_lat = float(raw_data.get("station_latitude") or requested_lat)
+        s_lon = float(raw_data.get("station_longitude") or requested_lon)
+        wkt_point = f"POINT({s_lon} {s_lat})"
+        city = raw_data.get("city") or fallback_city_name
 
         if station is None:
             station = EnvironmentalStation(
                 external_id=external_id,
-
-                name=(
-                    raw_data.get("station_name")
-                    or "Environmental source"
-                ),
-
+                name=raw_data.get("station_name") or "Environmental source",
                 city=city,
-
-                country=raw_data.get(
-                    "country"
-                ),
-
+                country=raw_data.get("country"),
                 provider=provider_name,
-
-                latitude=station_latitude,
-                longitude=station_longitude,
-
-                geom=WKTElement(
-                    wkt_point,
-                    srid=4326,
-                ),
-
+                source_type=source_type,
+                latitude=s_lat,
+                longitude=s_lon,
+                geom=WKTElement(wkt_point, srid=4326),
                 is_active=True,
-
-                last_requested_at=now,
-
-                last_successful_update=now,
+                last_requested_at=fetched_at,
+                last_successful_update=fetched_at,
             )
-
-            self.db.add(
-                station
-            )
-
-            # Required so station.id exists before measurement
-            # is created.
+            self.db.add(station)
             self.db.flush()
-
-        # =====================================================
-        # UPDATE EXISTING STATION/SOURCE
-        # =====================================================
-
         else:
-            station.name = (
-                raw_data.get("station_name")
-                or station.name
-            )
-
+            station.name = raw_data.get("station_name") or station.name
             if city is not None:
                 station.city = city
-
             if raw_data.get("country") is not None:
-                station.country = (
-                    raw_data.get("country")
-                )
-
-            station.provider = (
-                provider_name
-            )
-
-            station.latitude = (
-                station_latitude
-            )
-
-            station.longitude = (
-                station_longitude
-            )
-
-            station.geom = WKTElement(
-                wkt_point,
-                srid=4326,
-            )
-
+                station.country = raw_data.get("country")
+            station.provider = provider_name
+            station.source_type = source_type
+            station.latitude = s_lat
+            station.longitude = s_lon
+            station.geom = WKTElement(wkt_point, srid=4326)
             station.is_active = True
+            station.last_requested_at = fetched_at
+            station.last_successful_update = fetched_at
 
-            station.last_requested_at = (
-                now
+        # Дедупликация по точному времени наблюдения observed_at
+        existing = (
+            self.db.query(StationMeasurement)
+            .filter(
+                StationMeasurement.station_id == station.id,
+                StationMeasurement.observed_at == observed_at,
             )
-
-            station.last_successful_update = (
-                now
-            )
-
-        # =====================================================
-        # MEASUREMENT
-        # =====================================================
-
-        measurement = StationMeasurement(
-            station_id=station.id,
-
-            timestamp=now,
-
-            pm25=self._safe_float(
-                raw_data.get("pm25")
-            ),
-
-            pm10=self._safe_float(
-                raw_data.get("pm10")
-            ),
-
-            no2=self._safe_float(
-                raw_data.get("no2")
-            ),
-
-            co=self._safe_float(
-                raw_data.get("co")
-            ),
-
-            o3=self._safe_float(
-                raw_data.get("o3")
-            ),
-
-            temperature=self._safe_float(
-                raw_data.get("temperature")
-            ),
-
-            humidity=self._safe_float(
-                raw_data.get("humidity")
-            ),
-
-            wind_speed=self._safe_float(
-                raw_data.get("wind_speed")
-            ),
+            .first()
         )
 
-        self.db.add(
-            measurement
-        )
+        if existing is None:
+            measurement = StationMeasurement(
+                station_id=station.id,
+                timestamp=observed_at,
+                observed_at=observed_at,
+                fetched_at=fetched_at,
+                source_provider=provider_name,
+                source_type=source_type,
+                provider_aqi=raw_data.get("provider_aqi"),
+                pm25=raw_data.get("pm25"),
+                pm10=raw_data.get("pm10"),
+                no2=raw_data.get("no2"),
+                co=raw_data.get("co"),
+                o3=raw_data.get("o3"),
+                temperature=raw_data.get("temperature"),
+                humidity=raw_data.get("humidity"),
+                wind_speed=raw_data.get("wind_speed"),
+                wind_direction=raw_data.get("wind_direction"),
+                pressure=raw_data.get("pressure"),
+                precipitation=raw_data.get("precipitation"),
+            )
+            self.db.add(measurement)
 
+        self.db.commit()
+        self.db.refresh(station)
+        return station
+
+    # =========================================================
+    # HELPERS
+    # =========================================================
+
+    @staticmethod
+    def _parse_iso_utc(raw_str: Optional[str]) -> Optional[datetime]:
+        if not raw_str or not isinstance(raw_str, str):
+            return None
         try:
-            self.db.commit()
-
-            self.db.refresh(
-                station
-            )
-
-        except Exception:
-            self.db.rollback()
-            raise
-
-    # =========================================================
-    # DISTANCE
-    # =========================================================
+            dt = datetime.fromisoformat(raw_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
 
     @staticmethod
     def _haversine_distance_km(
@@ -806,87 +610,26 @@ class ProductionDataPipeline:
         lat2: float,
         lon2: float,
     ) -> float:
-        """
-        Calculate the great-circle distance between two
-        GPS coordinates in kilometres.
-        """
-
         earth_radius_km = 6371.0088
-
-        lat1_rad = radians(
-            lat1
-        )
-
-        lon1_rad = radians(
-            lon1
-        )
-
-        lat2_rad = radians(
-            lat2
-        )
-
-        lon2_rad = radians(
-            lon2
-        )
-
-        delta_lat = (
-            lat2_rad - lat1_rad
-        )
-
-        delta_lon = (
-            lon2_rad - lon1_rad
-        )
-
+        lat1_rad, lon1_rad = radians(lat1), radians(lon1)
+        lat2_rad, lon2_rad = radians(lat2), radians(lon2)
+        delta_lat = lat2_rad - lat1_rad
+        delta_lon = lon2_rad - lon1_rad
         a = (
             sin(delta_lat / 2) ** 2
-            + cos(lat1_rad)
-            * cos(lat2_rad)
-            * sin(delta_lon / 2) ** 2
+            + cos(lat1_rad) * cos(lat2_rad) * sin(delta_lon / 2) ** 2
         )
-
-        # Protect against tiny floating-point errors
-        # that could make `a` slightly greater than 1.
-        a = min(
-            1.0,
-            max(
-                0.0,
-                a,
-            ),
-        )
-
-        c = 2 * atan2(
-            sqrt(a),
-            sqrt(1 - a),
-        )
-
-        return (
-            earth_radius_km * c
-        )
-
-    # =========================================================
-    # HELPERS
-    # =========================================================
+        a = min(1.0, max(0.0, a))
+        return earth_radius_km * 2 * atan2(sqrt(a), sqrt(1 - a))
 
     @staticmethod
-    def _safe_float(
-        value: Any,
-    ) -> Optional[float]:
-        """
-        Safely convert external API values to float.
-        """
-
+    def _safe_float(value: Any) -> Optional[float]:
         if value is None:
             return None
-
         try:
-            result = float(
-                value
-            )
-
+            result = float(value)
         except (TypeError, ValueError):
             return None
-
         if result < 0:
             return None
-
         return result

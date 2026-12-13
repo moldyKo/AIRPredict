@@ -12,13 +12,10 @@ scheduler = AsyncIOScheduler(timezone="UTC")
 
 async def scheduled_environmental_ingestion():
     """
-    Refresh stations that have recently been requested
-    by AIRPredict users.
+    Refresh stations that have recently been requested by users,
+    and ensure Bishkek baseline coordinates are always monitored.
     """
-
-    logger.info(
-        "--- AIRPredict environmental update started ---"
-    )
+    logger.info("--- AIRPredict environmental update started ---")
 
     db = SessionLocal()
 
@@ -44,75 +41,64 @@ async def scheduled_environmental_ingestion():
             .all()
         )
 
-        logger.info(
-            f"Refreshing {len(stations)} active stations."
-        )
+        # Если активных пользовательских запросов за последние 24 часа не было,
+        # собираем данные для опорной точки Бишкека, чтобы история не прерывалась.
+        if not stations:
+            logger.info("No recently requested stations; running Bishkek baseline ingestion.")
+            bishkek_station = await pipeline.run_pipeline_for_coordinate(
+                lat=42.8746,
+                lon=74.5698,
+                city_name="Bishkek",
+            )
+            if bishkek_station is not None:
+                stations = [bishkek_station]
+
+        logger.info(f"Refreshing {len(stations)} active stations.")
 
         for station in stations:
             try:
-                success = await pipeline.run_pipeline_for_coordinate(
+                updated_station = await pipeline.run_pipeline_for_coordinate(
                     lat=station.latitude,
                     lon=station.longitude,
                     city_name=station.city,
                 )
 
-                if not success:
-                    logger.warning(
-                        f"Update failed for station {station.id}."
-                    )
+                if updated_station is None:
+                    logger.warning(f"Update failed for station {station.id}.")
                     continue
 
-                station.last_successful_update = datetime.now(
-                    timezone.utc
-                )
-
-                db.commit()
-
                 try:
-                    ml_engine.generate_72h_forecast(
-                        station_id=station.id
+                    await ml_engine.generate_168h_forecast(
+                        station_id=updated_station.id
                     )
-
                 except Exception:
                     logger.exception(
-                        f"Forecast generation failed "
-                        f"for station {station.id}."
+                        f"168h forecast generation failed for station {updated_station.id}."
                     )
 
             except Exception:
                 logger.exception(
-                    f"Environmental refresh failed "
-                    f"for station {station.id}."
+                    f"Environmental refresh failed for station {station.id}."
                 )
 
-        try:
-            ml_engine.evaluate_and_log_metrics(
-                horizon_hours=24
-            )
-
-        except Exception:
-            logger.exception(
-                "ML model evaluation failed."
-            )
+        for horizon in (1, 6, 12, 24, 48, 72, 168):
+            try:
+                ml_engine.evaluate_and_log_metrics(horizon_hours=horizon)
+            except Exception:
+                logger.exception(f"ML model evaluation failed for horizon {horizon}h.")
 
     except Exception:
-        logger.exception(
-            "Critical AIRPredict scheduler failure."
-        )
+        logger.exception("Critical AIRPredict scheduler failure.")
 
     finally:
         db.close()
 
-    logger.info(
-        "--- AIRPredict environmental update finished ---"
-    )
+    logger.info("--- AIRPredict environmental update finished ---")
 
 
 def start_scheduler():
     if scheduler.running:
-        logger.warning(
-            "AIRPredict scheduler is already running."
-        )
+        logger.warning("AIRPredict scheduler is already running.")
         return
 
     scheduler.add_job(

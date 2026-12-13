@@ -1,3 +1,4 @@
+from app.services.aqi_calculator import calculate_us_epa_aqi
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -23,61 +24,6 @@ router = APIRouter()
 # AQI HELPER
 # =========================================================
 
-def _pm25_to_aqi(
-    pm25: Optional[float],
-) -> Optional[float]:
-    """
-    Convert PM2.5 concentration to an approximate AQI value.
-    """
-
-    if pm25 is None:
-        return None
-
-    concentration = max(
-        0.0,
-        float(pm25),
-    )
-
-    breakpoints = [
-        (0.0, 9.0, 0, 50),
-        (9.1, 35.4, 51, 100),
-        (35.5, 55.4, 101, 150),
-        (55.5, 125.4, 151, 200),
-        (125.5, 225.4, 201, 300),
-        (225.5, 325.4, 301, 500),
-    ]
-
-    for (
-        concentration_low,
-        concentration_high,
-        aqi_low,
-        aqi_high,
-    ) in breakpoints:
-
-        if (
-            concentration_low
-            <= concentration
-            <= concentration_high
-        ):
-            aqi = (
-                (aqi_high - aqi_low)
-                / (
-                    concentration_high
-                    - concentration_low
-                )
-                * (
-                    concentration
-                    - concentration_low
-                )
-                + aqi_low
-            )
-
-            return round(
-                min(aqi, 500),
-                1,
-            )
-
-    return 500.0
 
 
 # =========================================================
@@ -140,9 +86,13 @@ def get_latest_measurement(
         "measurement": {
             "timestamp": measurement.timestamp,
 
-            "aqi": _pm25_to_aqi(
-                measurement.pm25
-            ),
+    "aqi": calculate_us_epa_aqi(
+        pm25=measurement.pm25,
+        pm10=measurement.pm10,
+        no2=measurement.no2,
+        co=measurement.co,
+        o3=measurement.o3,
+    ).aqi,
 
             "pm25": measurement.pm25,
             "pm10": measurement.pm10,
@@ -224,9 +174,13 @@ def get_station_trend(
 
                 "type": "actual",
 
-                "aqi": _pm25_to_aqi(
-                    measurement.pm25
-                ),
+                "aqi": calculate_us_epa_aqi(
+                    pm25=measurement.pm25,
+                    pm10=measurement.pm10,
+                    no2=measurement.no2,
+                    co=measurement.co,
+                    o3=measurement.o3,
+                ).aqi,
 
                 "pm25": measurement.pm25,
                 "pm10": measurement.pm10,

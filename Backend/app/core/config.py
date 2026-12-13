@@ -69,5 +69,14 @@ class Settings(BaseSettings):
         case_sensitive=True,
     )
 
+    CRON_SECRET: str = Field(
+        default="",
+        validation_alias="CRON_SECRET"
+    )
+
+    MAX_OBSERVATION_AGE_MINUTES: int = 180  # 3 часа — порог устаревания датчика
+    CACHE_FRESHNESS_MINUTES: int = 35       # 35 минут — порог перезапроса при визите пользователя
+    NEAREST_STATION_RADIUS_KM: float = 35.0
+
 
 settings = Settings()

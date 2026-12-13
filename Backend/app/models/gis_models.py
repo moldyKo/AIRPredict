@@ -177,3 +177,40 @@ class StationMeasurement(Base):
             "timestamp",
         ),
     )
+
+    # В class EnvironmentalStation(Base) после provider:
+    source_type = Column(
+        String(30),
+        default="unknown",
+        nullable=False,
+    )
+
+# В class StationMeasurement(Base) после timestamp:
+    observed_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+
+    fetched_at = Column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    source_provider = Column(
+        String(50),
+        nullable=True,
+    )
+
+    source_type = Column(
+        String(30),
+        default="unknown",
+        nullable=True,
+    )
+
+    provider_aqi = Column(Float, nullable=True)
+
+# И в блоке Weather в StationMeasurement:
+    wind_direction = Column(Float, nullable=True)
+    pressure = Column(Float, nullable=True)
+    precipitation = Column(Float, nullable=True)
