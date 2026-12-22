@@ -76,7 +76,7 @@ class Settings(BaseSettings):
 
     MAX_OBSERVATION_AGE_MINUTES: int = 180  # 3 часа — порог устаревания датчика
     CACHE_FRESHNESS_MINUTES: int = 35       # 35 минут — порог перезапроса при визите пользователя
-    NEAREST_STATION_RADIUS_KM: float = 35.0
+    NEAREST_STATION_RADIUS_KM: float = 25.0
 
 
 settings = Settings()
