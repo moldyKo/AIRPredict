@@ -33,9 +33,17 @@ app = FastAPI(
 )
 
 
+allowed_origins = list(
+    {
+        *settings.ALLOWED_ORIGINS,
+        "https://air-predict.vercel.app",
+        "http://localhost:3000",
+    }
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

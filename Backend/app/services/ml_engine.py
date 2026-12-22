@@ -533,19 +533,29 @@ class EnvironmentalMLEngine:
 
         for p in predictions:
             candidates = by_station.get(p.station_id) or []
-            matched = [
-                c for c in candidates
-                if abs(((c.observed_at or c.timestamp) - p.target_time).total_seconds()) <= 2100
-            ]
+            tgt_dt = p.target_time
+            if tgt_dt is None:
+                continue
+            if tgt_dt.tzinfo is None:
+                tgt_dt = tgt_dt.replace(tzinfo=timezone.utc)
+
+            matched = []
+            for c in candidates:
+                obs_dt = c.observed_at or c.timestamp
+                if obs_dt is None:
+                    continue
+                if obs_dt.tzinfo is None:
+                    obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                diff_sec = abs((obs_dt - tgt_dt).total_seconds())
+                if diff_sec <= 2100:
+                    matched.append((diff_sec, c))
+
             if not matched:
                 continue
-            best_actual = min(
-                matched,
-                key=lambda c: abs(((c.observed_at or c.timestamp) - p.target_time).total_seconds()),
-            )
+
+            _, best_actual = min(matched, key=lambda item: item[0])
             y_true.append(float(best_actual.pm25))
             y_pred.append(float(p.predicted_pm25))
-
         if len(y_true) < 10:
             return None
 
