@@ -49,7 +49,7 @@ class StationService:
 
         for station, distance_meters in candidates:
             distance_km = float(distance_meters) / 1000.0
-            is_physical = getattr(station, "source_type", None) == "physical_sensor" or (station.provider or "").lower() in {"openaq", "waqi"}
+            is_physical = getattr(station, "source_type", None) == "physical_sensor"
 
             if is_physical and distance_km <= settings.NEAREST_STATION_RADIUS_KM:
                 if nearest_physical is None or distance_km < nearest_physical[1]:
