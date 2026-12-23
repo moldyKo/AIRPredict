@@ -542,7 +542,8 @@ class ProductionDataPipeline:
             if raw_data.get("country") is not None:
                 station.country = raw_data.get("country")
             station.provider = provider_name
-            station.source_type = source_type
+            if hasattr(station, "source_type"):
+                station.source_type = source_type
             station.latitude = s_lat
             station.longitude = s_lon
             station.geom = WKTElement(wkt_point, srid=4326)

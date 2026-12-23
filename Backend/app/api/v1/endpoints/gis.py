@@ -118,6 +118,18 @@ async def get_nearest_station(
         except Exception:
             db.rollback()
 
+    latest_source_type = (
+        getattr(latest_measurement, "source_type", None)
+        if latest_measurement is not None
+        else None
+    )
+    provider_lower = (getattr(station, "provider", None) or "").lower()
+    station_source_type = (
+        getattr(station, "source_type", None)
+        or latest_source_type
+        or ("physical_sensor" if provider_lower in {"openaq", "waqi"} else "modeled")
+    )
+
     return {
         "source": {
             "id": station.id,
@@ -126,7 +138,7 @@ async def get_nearest_station(
             "city": station.city,
             "country": station.country,
             "provider": station.provider,
-            "source_type": station.source_type,
+            "source_type": station_source_type,
             "latitude": station.latitude,
             "longitude": station.longitude,
             "distance_km": round(distance_km, 2) if distance_km is not None else None,
@@ -139,7 +151,7 @@ async def get_nearest_station(
                 "fetched_at": latest_measurement.fetched_at,
                 "age_minutes": age_minutes,
                 "is_stale": is_stale,
-                "source_type": latest_measurement.source_type or station.source_type,
+                "source_type": latest_source_type or station_source_type,
                 "aqi": aqi_info.aqi if aqi_info else None,
                 "dominant_pollutant": aqi_info.dominant_pollutant if aqi_info else None,
                 "aqi_basis": aqi_info.basis_label if aqi_info else None,
